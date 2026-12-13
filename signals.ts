@@ -10,6 +10,18 @@ export function okMarkerInFailure(output: string): string | undefined {
 	return output.split("\n").map((l) => l.trim()).find((l) => OK_MARK.test(l));
 }
 
+/**
+ * "Command exited 0, but no tests actually ran (or all were skipped)".
+ * Ignored whenever at least one test positively passed so normal suites like "5 passed, 1 skipped" do not false-alarm.
+ */
+const POSITIVE_PASS = /(\b[1-9]\d*\s+(?:passed|passing|succeeded)\b|#\s*pass\s+[1-9]\d*|\bpassed\s*[:=]\s*[1-9]\d*|\b(?:ran|executed)\s+[1-9]\d*\s+tests?\b)/i;
+const SILENT_SKIP = /(\bcollected\s+0\s+items\b|\b(?:ran|executed)\s+0\s+tests?\b|\bno\s+tests?\s+(?:found|ran|executed|matched|to\s+run)\b|\bno\s+test\s+files?\b|\bno\s+files?\s+matched\b|#\s*tests?\s+0\b|\b0\s+(?:tests?|specs?|passing|passed)\b|\bTests?:\s*0\s+(?:total|passed)\b|\ball\s+tests?\s+skipped\b|\b[1-9]\d*\s+skipped\b)/i;
+
+export function silentSkipInSuccess(output: string): string | undefined {
+	if (POSITIVE_PASS.test(output)) return undefined;
+	return output.split("\n").map((l) => l.trim()).find((l) => SILENT_SKIP.test(l));
+}
+
 /** Lines that say which check failed, so the explainer sees more than the last summary lines. */
 export function failureDetail(output: string, max = 6): string[] {
 	const re = /(not ok|✖|\bfail|error|expected|actual|assert|exception)/i;

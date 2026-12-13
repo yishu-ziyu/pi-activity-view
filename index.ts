@@ -13,16 +13,48 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { homedir } from "os";
-import { registerExplain } from "./explain.ts";
-import { okMarkerInFailure } from "./signals.ts";
+import { loadConfig, type ActivityViewConfig } from "./config.ts";
+import { failureDetail, okMarkerInFailure, silentSkipInSuccess } from "./signals.ts";
 
 type Result = { isError: boolean; text: string };
 type Call = { id: string; name: string; args: any; result?: Result; group: Group; ts?: number };
 type Group = { id: string; calls: Call[]; phases: string[]; phaseDone?: boolean };
 
-const READ_TOOLS = new Set(["read", "read_symbol", "grep", "find", "ls", "fetch_content", "web_search", "module_report"]);
+const BASE_READ_TOOLS = new Set(["read", "read_symbol", "grep", "find", "ls", "fetch_content", "web_search", "module_report"]);
 const EDIT_TOOLS = new Set(["edit", "write"]);
-const CHECK_CMD = /\b(test|tests|build|typecheck|check|lint|xcodebuild|pytest|vitest|jest|swift|cargo|tsc|npm run|pnpm|make)\b/i;
+const BASE_CHECK_CMD = /\b(test|tests|build|typecheck|check|lint|xcodebuild|pytest|vitest|jest|swift|cargo|tsc|npm run|pnpm|make)\b/i;
+
+function isReadTool(name: string, cfg: ActivityViewConfig): boolean {
+	return BASE_READ_TOOLS.has(name) || cfg.grouping.extraReadTools.includes(name);
+}
+
+function isCheckCommand(cmd: string, cfg: ActivityViewConfig): boolean {
+	if (BASE_CHECK_CMD.test(cmd)) return true;
+	for (const src of cfg.grouping.extraCheckPatterns) {
+		try {
+			if (new RegExp(src, "i").test(cmd)) return true;
+		} catch {
+			// Ignore malformed user regex
+		}
+	}
+	return false;
+}
+
+function groupHasError(g: Group): boolean {
+	return g.calls.some((c) => c.result?.isError);
+}
+
+function errorPreviewLines(c: Call, theme: Theme): string[] {
+	if (!c.result?.isError) return [];
+	const hits = failureDetail(c.result.text, 3);
+	const fallback = c.result.text
+		.split("\n")
+		.map((l) => l.trim())
+		.filter((l) => l && !/^Command exited with code/.test(l))
+		.slice(-2);
+	const picked = hits.length > 0 ? hits : fallback;
+	return picked.map((l) => `       ${theme.fg("error", l.slice(0, 140))}`);
+}
 
 const calls = new Map<string, Call>();
 const invalidators = new Map<string, () => void>();
@@ -42,7 +74,7 @@ function shortPath(p: string) {
 	return p.startsWith(h) ? `~${p.slice(h.length)}` : p;
 }
 
-function argSummary(name: string, args: any): string {
+function argSummary(_name: string, args: any): string {
 	if (!args) return "";
 	const v = args.path ?? args.command ?? args.pattern ?? args.query ?? args.url ?? args.subject;
 	if (typeof v === "string") return shortPath(v.split("\n")[0]);
@@ -118,20 +150,22 @@ function rebuildSoon() {
 function groupHeader(g: Group, open: boolean, theme: Theme): string {
 	const last = g.calls[g.calls.length - 1];
 	const running = g.calls.some((c) => !c.result);
-	const glyph = running
-		? theme.fg("warning", "◐")
-		: last.result?.isError
-			? theme.fg("error", "✗")
-			: g.phaseDone
-				? theme.fg("success", "✓")
-				: theme.fg("muted", "·");
+	let glyph = theme.fg("muted", "·");
+	if (running) {
+		glyph = theme.fg("warning", "◐");
+	} else if (last.result?.isError) {
+		glyph = theme.fg("error", "✗");
+	} else if (g.phaseDone) {
+		glyph = theme.fg("success", "✓");
+	}
 	let read = 0, cmd = 0;
 	const other = new Map<string, number>();
 	const files = new Set<string>();
 	const errs = new Map<string, number>();
+	const cfg = loadConfig();
 	for (const c of g.calls) {
 		if (c.name === "todo") continue;
-		if (READ_TOOLS.has(c.name)) read++;
+		if (isReadTool(c.name, cfg)) read++;
 		else if (c.name === "bash") cmd++;
 		else if (EDIT_TOOLS.has(c.name)) files.add(c.args?.path ?? "?");
 		else other.set(c.name, (other.get(c.name) ?? 0) + 1);
@@ -158,16 +192,20 @@ function groupHeader(g: Group, open: boolean, theme: Theme): string {
 	const title = g.phases.length ? theme.bold(g.phases.join(" → ")) + (parts.length ? theme.fg("muted", " · ") : "") : "";
 	const lastLine = last.result?.isError ? theme.fg("error", `最后一步失败：${last.name} ${argSummary(last.name, last.args).slice(0, 40)}`) : "";
 	// "Last step failed" goes first so a narrow terminal never cuts it off.
-	return ` ${glyph} ${title}${lastLine ? lastLine + "  " : ""}${theme.fg("muted", parts.join(" · "))}${errPart}${theme.fg("dim", open ? "  ▾" : "  ▸")}`;
+	const lastPrefix = lastLine ? `${lastLine}  ` : "";
+	return ` ${glyph} ${title}${lastPrefix}${theme.fg("muted", parts.join(" · "))}${errPart}${theme.fg("dim", open ? "  ▾" : "  ▸")}`;
 }
 
 function callLine(c: Call, theme: Theme): string {
-	const mark = !c.result ? theme.fg("warning", "◐") : c.result.isError ? theme.fg("error", "✗") : theme.fg("dim", "·");
+	let mark = theme.fg("warning", "◐");
+	if (c.result) {
+		mark = c.result.isError ? theme.fg("error", "✗") : theme.fg("dim", "·");
+	}
 	return `     ${mark} ${theme.fg("toolTitle", c.name)} ${theme.fg("muted", argSummary(c.name, c.args))}`;
 }
 
-function isOpen(g: Group) {
-	return expandedById.get(g.id) === true;
+function isOpen(g: Group, cfg: ActivityViewConfig) {
+	return expandedById.get(g.id) === true || (cfg.grouping.autoExpandOnError && groupHasError(g));
 }
 
 export default function (pi: ExtensionAPI) {
@@ -182,6 +220,7 @@ export default function (pi: ExtensionAPI) {
 					// Not yet in the session (streaming). One quiet line until the message is saved.
 					return lines([` ${theme.fg("warning", "◐")} ${theme.fg("toolTitle", _toolName)} ${theme.fg("muted", argSummary(_toolName, args))}`]);
 				}
+				const cfg = loadConfig();
 				const g = call.group;
 				const first = g.calls[0] === call;
 				if (first) {
@@ -190,25 +229,34 @@ export default function (pi: ExtensionAPI) {
 					if (was !== undefined && was !== rc.expanded) {
 						for (const c of g.calls.slice(1)) invalidators.get(c.id)?.();
 					}
-					return lines(rc.expanded ? [groupHeader(g, true, theme), callLine(call, theme)] : [groupHeader(g, false, theme)]);
+					const open = isOpen(g, cfg);
+					if (!open) return lines([groupHeader(g, false, theme)]);
+					const showFullFirst = g.calls.every((c) => expandedById.get(c.id));
+					const errLines = cfg.grouping.autoExpandOnError && !showFullFirst ? errorPreviewLines(call, theme) : [];
+					return lines([groupHeader(g, true, theme), callLine(call, theme), ...errLines]);
 				}
 				expandedById.set(call.id, rc.expanded);
-				return isOpen(g) ? lines([callLine(call, theme)]) : EMPTY;
+				if (!isOpen(g, cfg)) return EMPTY;
+				const errLines = cfg.grouping.autoExpandOnError && !rc.expanded ? errorPreviewLines(call, theme) : [];
+				return lines([callLine(call, theme), ...errLines]);
 			},
 			renderResult(result: any, opts: any, theme: Theme, rc: any) {
 				const call = calls.get(rc.toolCallId);
 				if (!call) return EMPTY;
+				const cfg = loadConfig();
 				const g = call.group;
 				const first = g.calls[0] === call;
 				// The first row's click opens the group; its own output shows only when every row is expanded (Ctrl+O).
-				const show = first ? g.calls.every((c) => expandedById.get(c.id)) : isOpen(g) && opts.expanded;
+				const show = first ? g.calls.every((c) => expandedById.get(c.id)) : isOpen(g, cfg) && opts.expanded;
 				if (!show) return EMPTY;
 				if (base?.renderResult) {
 					try {
 						return base.renderResult(result, { ...opts, expanded: true }, theme, rc);
-					} catch {}
+					} catch {
+						return lines(textOf(result.content).split("\n").map((l) => `       ${theme.fg("toolOutput", l)}`));
+					}
 				}
-				return lines(textOf(result.content).split("\n").map((l) => "       " + theme.fg("toolOutput", l)));
+				return lines(textOf(result.content).split("\n").map((l) => `       ${theme.fg("toolOutput", l)}`));
 			},
 		} as any;
 	});
@@ -216,6 +264,7 @@ export default function (pi: ExtensionAPI) {
 	// ---------- C: result card ----------
 
 	function turnFacts(ctx: ExtensionContext) {
+		const cfg = loadConfig();
 		const branch = ctx.sessionManager.getBranch() as any[];
 		let start = branch.length - 1;
 		while (start > 0 && !(branch[start].type === "message" && branch[start].message.role === "user")) start--;
@@ -226,7 +275,8 @@ export default function (pi: ExtensionAPI) {
 		const cwd = ctx.cwd;
 		const checks: { cmd: string; code: string; tail: string }[] = [];
 		const contradictions: { cmd: string; snippet: string }[] = [];
-		let n = 0, t0 = 0, t1 = 0, tasks: any[] | undefined;
+		const silentSkips: { cmd: string; snippet: string }[] = [];
+		let n = 0, t0 = 0, t1 = 0, hasError = false, tasks: any[] | undefined;
 		for (const e of turn) {
 			if (e.type !== "message") continue;
 			const m = e.message;
@@ -245,6 +295,7 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 			} else if (m.role === "toolResult") {
+				if (m.isError) hasError = true;
 				if (m.toolName === "todo" && Array.isArray(m.details?.tasks)) tasks = m.details.tasks;
 				const c = callMap.get(m.toolCallId);
 				if (!c || c.name !== "bash") continue;
@@ -252,21 +303,27 @@ export default function (pi: ExtensionAPI) {
 				const text = textOf(m.content);
 				const outLines = text.split("\n").map((l) => l.trim()).filter((l) => l && !/^Command exited with code/.test(l));
 				const code = m.isError ? (text.match(/exited with code (\d+)/)?.[1] ?? "错误") : "0";
-				if (CHECK_CMD.test(cmd)) checks.push({ cmd, code, tail: outLines[outLines.length - 1] ?? "" });
+				const isCheck = isCheckCommand(cmd, cfg);
+				if (isCheck) checks.push({ cmd, code, tail: outLines[outLines.length - 1] ?? "" });
 				if (m.isError) {
 					const hit = okMarkerInFailure(text);
 					if (hit) contradictions.push({ cmd, snippet: hit });
+				} else if (isCheck) {
+					const skip = silentSkipInSuccess(text);
+					if (skip) silentSkips.push({ cmd, snippet: skip });
 				}
 			}
 		}
 		const todo = tasks?.filter((t) => t.status !== "deleted");
 		return {
 			calls: n,
+			hasError,
 			minutes: t0 && t1 ? Math.round((t1 - t0) / 60000) : undefined,
 			files: [...files],
 			scratch: [...scratch],
 			checks,
 			contradictions,
+			silentSkips,
 			todoDone: todo?.filter((t) => t.status === "completed").length,
 			todoTotal: todo?.length,
 			todoActive: todo?.find((t) => t.status === "in_progress")?.subject,
@@ -276,7 +333,16 @@ export default function (pi: ExtensionAPI) {
 	pi.registerEntryRenderer<ReturnType<typeof turnFacts>>("activity-result", (entry, { expanded }, theme) => {
 		const f = entry.data;
 		if (!f) return undefined;
-		const dur = f.minutes === undefined ? "" : f.minutes < 1 ? " · 不到 1 分" : f.minutes >= 60 ? ` · ${Math.floor(f.minutes / 60)} 小时 ${f.minutes % 60} 分` : ` · ${f.minutes} 分`;
+		let dur = "";
+		if (f.minutes !== undefined) {
+			if (f.minutes < 1) {
+				dur = " · 不到 1 分";
+			} else if (f.minutes >= 60) {
+				dur = ` · ${Math.floor(f.minutes / 60)} 小时 ${f.minutes % 60} 分`;
+			} else {
+				dur = ` · ${f.minutes} 分`;
+			}
+		}
 		const out = ["", ` ${theme.fg("accent", "◆ 本轮记录")}${theme.fg("muted", ` · ${f.calls} 次调用${dur} · 改 ${f.files.length} 个文件${f.scratch?.length ? `（另写 ${f.scratch.length} 个项目外临时文件）` : ""}`)}${theme.fg("dim", expanded ? "  ▾" : "  ▸")}`];
 		const lastCheck = f.checks[f.checks.length - 1];
 		if (lastCheck) {
@@ -289,6 +355,10 @@ export default function (pi: ExtensionAPI) {
 			const c = f.contradictions[f.contradictions.length - 1];
 			out.push(`   ${theme.fg("warning", "⚠")} 输出像成功，命令却失败${f.contradictions.length > 1 ? ` ×${f.contradictions.length}` : ""}：${theme.fg("muted", c.cmd.slice(0, 50))} ${theme.fg("dim", `「${c.snippet}」`)}`);
 		}
+		if (f.silentSkips?.length) {
+			const s = f.silentSkips[f.silentSkips.length - 1];
+			out.push(`   ${theme.fg("warning", "⚠")} 退出码 0，但疑似未实际执行测试${f.silentSkips.length > 1 ? ` ×${f.silentSkips.length}` : ""}：${theme.fg("muted", s.cmd.slice(0, 50))} ${theme.fg("dim", `「${s.snippet}」`)}`);
+		}
 		if (f.todoTotal) {
 			out.push(`   ${theme.fg("muted", `待办 ${f.todoDone}/${f.todoTotal}`)}${f.todoActive ? theme.fg("muted", " · 进行中：") + f.todoActive : ""}`);
 		}
@@ -296,31 +366,15 @@ export default function (pi: ExtensionAPI) {
 			if (f.files.length) out.push("", theme.fg("muted", "   改动的文件"), ...f.files.map((p) => `     ${shortPath(p)}`));
 			if (f.checks.length) out.push("", theme.fg("muted", "   检查命令（按时间）"), ...f.checks.map((c) => `     ${c.code === "0" ? "✓" : "✗"} ${c.cmd.slice(0, 70)} → ${c.code}`));
 			if (f.contradictions.length) out.push("", theme.fg("muted", "   输出像成功、命令却失败"), ...f.contradictions.map((c) => `     ${c.cmd.slice(0, 50)} 「${c.snippet}」`));
+			if (f.silentSkips?.length) out.push("", theme.fg("muted", "   退出码 0、但未实际执行测试"), ...f.silentSkips.map((s) => `     ${s.cmd.slice(0, 50)} 「${s.snippet}」`));
 		}
 		return lines(out);
 	});
 
-	// One card per run: the plain-language card when it runs (with these facts in its title line),
-	// otherwise this fact card on its own.
-	const explainEnabled = process.env.PI_ACTIVITY_EXPLAIN !== "0";
-	const wantsExplain = (f: ReturnType<typeof turnFacts>) => explainEnabled && (f.files.length > 0 || (f.todoTotal ?? 0) > (f.todoDone ?? 0));
-	const factsLine = (f: ReturnType<typeof turnFacts>) => {
-		const dur = f.minutes === undefined ? "" : f.minutes < 1 ? " · 不到 1 分" : f.minutes >= 60 ? ` · ${Math.floor(f.minutes / 60)} 小时 ${f.minutes % 60} 分` : ` · ${f.minutes} 分`;
-		return `${f.calls} 次调用${dur} · 改 ${f.files.length} 个文件${f.scratch?.length ? `（另写 ${f.scratch.length} 个项目外临时文件）` : ""}`;
-	};
-
 	pi.on("agent_end", async (_e, ctx) => {
 		const f = turnFacts(ctx);
-		if (f.calls > 0 && !wantsExplain(f)) pi.appendEntry("activity-result", f);
+		if (f.calls > 0) pi.appendEntry("activity-result", f);
 	});
-
-	if (explainEnabled) {
-		registerExplain(
-			pi,
-			(ctx) => wantsExplain(turnFacts(ctx)),
-			(ctx) => factsLine(turnFacts(ctx)),
-		);
-	}
 
 	// ---------- keep grouping in sync ----------
 	pi.on("session_start", async (_e, ctx) => {

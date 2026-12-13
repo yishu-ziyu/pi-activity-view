@@ -1,7 +1,7 @@
 {
   "name": "pi-activity-view",
   "version": "0.1.0",
-  "description": "Display-only Pi extension: group tool calls, explain each run in plain language with cited evidence, prefill the next step.",
+  "description": "Display-only Pi extension: group consecutive tool calls and show a concise mechanical fact summary.",
   "keywords": [
     "pi-package"
   ],
@@ -12,8 +12,8 @@
   },
   "homepage": "https://github.com/yishu-ziyu/pi-activity-view#readme",
   "files": [
+    "config.ts",
     "index.ts",
-    "explain.ts",
     "signals.ts",
     "README.md",
     "LICENSE"
